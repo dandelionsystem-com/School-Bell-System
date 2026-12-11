@@ -38,6 +38,11 @@ namespace SchoolBell
         Timer clockTimer = new Timer();
         int targetSlotIndex = -1;
         int targetDay = -1;
+        DateTime nextBellTime = DateTime.MaxValue;
+
+        FileSystemWatcher settingsWatcher;
+        Timer reloadTimer = new Timer();
+        DateTime ignoreWatcherUntil = DateTime.MinValue;
 
         Button[] dayButtons;
         bool suppressGridEvents = false;
@@ -96,6 +101,8 @@ namespace SchoolBell
             SelectDay(todayIdx);
 
             bellTimer.Tick += BellTimer_Tick;
+            reloadTimer.Interval = 1000;
+            reloadTimer.Tick += ReloadTimer_Tick;
             clockTimer.Interval = 1000;
             clockTimer.Tick += ClockTimer_Tick;
             clockTimer.Start();
@@ -321,8 +328,13 @@ namespace SchoolBell
 
         void ClockTimer_Tick(object sender, EventArgs e)
         {
-            if (DateTime.Now.Second == 0)
-                ScheduleNextBell();
+            // Periodic re-sync (handles PC clock changes / sleep), but never touch a
+            // bell that is about to fire: rescheduling at second 0 used to race with
+            // bellTimer and skip the bell because its time was already "in the past".
+            if (DateTime.Now.Second != 0) return;
+            if (bellTimer.Enabled && (nextBellTime - DateTime.Now).TotalSeconds < 90)
+                return;
+            ScheduleNextBell();
         }
 
         void ScheduleNextBell()
@@ -360,12 +372,14 @@ namespace SchoolBell
                     bellTimer.Interval = (int)ms;
                     targetDay = dIdx;
                     targetSlotIndex = best;
+                    nextBellTime = bestTime;
                     bellTimer.Start();
                     lbNextBell.Text = "Next bell: " + dayNames[dIdx] + " " + bestTime.ToString("HH:mm");
                     return;
                 }
             }
             lbNextBell.Text = "Next bell: (none scheduled)";
+            nextBellTime = DateTime.MaxValue;
             targetDay = -1;
             targetSlotIndex = -1;
         }
@@ -375,6 +389,53 @@ namespace SchoolBell
             lbFile.Text = "Current Loaded Settings File: " +
                 (string.IsNullOrEmpty(currentSettingsPath) ? "(new)" : currentSettingsPath);
             try { File.WriteAllText(lastFilePointer, currentSettingsPath ?? ""); } catch { }
+            WatchSettingsFile();
+        }
+
+        // Reload the loaded settings file automatically when it is edited outside the app
+        // (e.g. in Notepad), so a hand-edited schedule takes effect without a restart.
+        void WatchSettingsFile()
+        {
+            if (settingsWatcher != null)
+            {
+                settingsWatcher.EnableRaisingEvents = false;
+                settingsWatcher.Dispose();
+                settingsWatcher = null;
+            }
+            if (string.IsNullOrEmpty(currentSettingsPath)) return;
+            try
+            {
+                string full = Path.GetFullPath(currentSettingsPath);
+                settingsWatcher = new FileSystemWatcher(Path.GetDirectoryName(full), Path.GetFileName(full));
+                settingsWatcher.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName;
+                settingsWatcher.SynchronizingObject = this;
+                settingsWatcher.Changed += SettingsFile_Changed;
+                settingsWatcher.Created += SettingsFile_Changed;
+                settingsWatcher.Renamed += SettingsFile_Changed;
+                settingsWatcher.EnableRaisingEvents = true;
+            }
+            catch { settingsWatcher = null; }
+        }
+
+        void SettingsFile_Changed(object sender, FileSystemEventArgs e)
+        {
+            if (DateTime.Now < ignoreWatcherUntil) return; // our own save
+            // editors fire several events per save; wait until the file settles
+            reloadTimer.Stop();
+            reloadTimer.Start();
+        }
+
+        void ReloadTimer_Tick(object sender, EventArgs e)
+        {
+            reloadTimer.Stop();
+            if (string.IsNullOrEmpty(currentSettingsPath) || !File.Exists(currentSettingsPath)) return;
+            if (dirty)
+            {
+                lbStatus.Text = "Settings file changed on disk - unsaved changes in the app were kept";
+                return;
+            }
+            LoadFromFile(currentSettingsPath, silent: true);
+            lbStatus.Text = "Settings reloaded from file " + DateTime.Now.ToString("HH:mm:ss");
         }
 
         string BuildSettingsText()
@@ -498,6 +559,7 @@ namespace SchoolBell
         {
             dgv.EndEdit();
             string text = BuildSettingsText();
+            ignoreWatcherUntil = DateTime.Now.AddSeconds(3);
             try
             {
                 File.WriteAllText(settingsFile, text);
@@ -607,6 +669,7 @@ namespace SchoolBell
 
         private void miSave_Click(object sender, EventArgs e)
         {
+            ignoreWatcherUntil = DateTime.Now.AddSeconds(3);
             try { File.WriteAllText(settingsFile, BuildSettingsText()); }
             catch (Exception ex) { MessageBox.Show("Cannot save settings.txt:\r\n" + ex.Message); return; }
             SetDirty(false);
@@ -627,6 +690,7 @@ namespace SchoolBell
                 }
                 try
                 {
+                    ignoreWatcherUntil = DateTime.Now.AddSeconds(3);
                     File.WriteAllText(sfd.FileName, BuildSettingsText());
                     currentSettingsPath = sfd.FileName;
                     UpdateFileStatus();

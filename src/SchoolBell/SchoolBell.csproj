@@ -199,4 +199,11 @@
     </Content>
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+  <Target Name="CleanFrameworkOutput" AfterTargets="Build">
+    <ItemGroup>
+      <FrameworkFilesToDelete Include="$(TargetDir)mscorlib.dll" />
+      <FrameworkFilesToDelete Include="$(TargetDir)*.nlp" />
+    </ItemGroup>
+    <Delete Files="@(FrameworkFilesToDelete)" ContinueOnError="true" />
+  </Target>
 </Project>
